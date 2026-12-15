@@ -1,0 +1,1031 @@
+---
+title: "Exploratory Data Analysis"
+author: "STOR 320.02 Group 3"
+date: "2026-11-14"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(tidyverse)
+library(tidymodels)
+library(janitor)
+library(skimr)
+library(scales)
+library(knitr)
+
+# Import Data Below
+inequality <- read_csv("../data/combined_final_last_10_years copy.csv") |>
+  clean_names() |>
+  mutate(across(where(is.character), as.factor))
+
+source_caption <- "Source: Income Inequality data (Kaggle), 2006–2016"
+```
+
+> **Source note:** This RMarkdown was restored from the completed EDA HTML and the earlier team source file. The visible analysis code and written findings are preserved; the setup uses a repository-relative dataset path. The original submitted HTML is preserved separately.
+
+# Statement of the Business Problem
+
+In the era of large, multinational corporations, businesses are
+constantly trying to expand their reach by entering new markets.
+However, the opening of a branch in a new country requires a deep
+understanding of the country, such as the purchasing behaviors of its
+citizens, local regulations, and supply chain logistics. One useful
+metric for businesses in this context is the Gini index. In the income
+inequality dataset, we see how countries perform in income inequality as
+well as other metrics, such as democracy score, taxation levels, and
+income. Income inequality is measured by the Gini index, which scores
+inequality from 0 to 100, with 0 being perfect equality and 100 being
+perfect inequality. The Gini index is an important metric because it
+reveals the economic state of a country. We would like to give
+businesses the ability to predict a country’s Gini index. This metric
+can be used to anticipate consumer spending, set price points, evaluate
+market risks, and determine the best countries for expansion.
+
+# Data Quality Report
+
+```{r}
+dim(inequality)
+```
+
+```{r}
+glimpse(inequality)
+```
+
+```{r}
+sum(duplicated(inequality))
+```
+
+The data has 1,234 rows and 10 columns covering 138 countries from
+2006 to 2016, with no duplicated rows. Each row is one country in one
+year.
+
+## Continuous Features
+
+```{r}
+ineq_num <- inequality |> select(where(is.numeric))
+
+ineq_num |>
+  skim_without_charts() |>
+  skimr::focus(
+    skim_variable, complete_rate,
+    numeric.p0, numeric.p25, numeric.mean, numeric.p50,
+    numeric.p75, numeric.p100, numeric.sd
+  ) |>
+  as_tibble() |>
+  mutate(
+    count       = nrow(ineq_num),
+    pct_miss    = 100 * (1 - complete_rate),
+    cardinality = map_int(ineq_num, ~ dplyr::n_distinct(.x, na.rm = TRUE))
+  ) |>
+  select(
+    Feature     = skim_variable,
+    Count       = count,
+    `% Miss.`   = pct_miss,
+    Cardinality = cardinality,
+    Min         = numeric.p0,
+    `1st Qrt.`  = numeric.p25,
+    Mean        = numeric.mean,
+    Median      = numeric.p50,
+    `3rd Qrt.`  = numeric.p75,
+    Max         = numeric.p100,
+    `Std. Dev.` = numeric.sd
+  ) |>
+  kable(digits = 2, caption = "Data quality report - continuous features")
+```
+
+## Categorical Features
+
+```{r}
+ineq_cat <- inequality |> select(where(is.factor))
+
+mode_stats <- function(x) {
+  counts <- sort(table(x, useNA = "no"), decreasing = TRUE)
+  n_obs  <- sum(!is.na(x))
+
+  nth_name  <- function(k) if (length(counts) >= k) names(counts)[k] else NA_character_
+  nth_count <- function(k) if (length(counts) >= k) as.integer(counts[[k]]) else NA_integer_
+
+  tibble(
+    Mode             = nth_name(1),
+    `Mode Freq.`     = nth_count(1),
+    `Mode %`         = 100 * nth_count(1) / n_obs,
+    `2nd Mode`       = nth_name(2),
+    `2nd Mode Freq.` = nth_count(2),
+    `2nd Mode %`     = 100 * nth_count(2) / n_obs
+  )
+}
+
+tibble(
+  Feature     = names(ineq_cat),
+  Count       = nrow(ineq_cat),
+  `% Miss.`   = map_dbl(ineq_cat, ~ 100 * mean(is.na(.x))),
+  Cardinality = map_int(ineq_cat, ~ dplyr::n_distinct(.x, na.rm = TRUE))
+) |>
+  bind_cols(map(ineq_cat, mode_stats) |> list_rbind()) |>
+  kable(digits = 1, caption = "Data quality report - categorical features")
+```
+
+Reading the two tables column by column:
+
+- No feature has missing values, but investment has a minimum of
+  exactly 0 and tax revenue ranges from 0.04% to 62.9% of GDP.
+- Income per person has a mean ($20,520) far above its median
+  ($13,700), so it is strongly right-skewed.
+- `country` has 138 levels and is the identifier. Its mode
+  is not meaningful because 74 countries are tied at 11 rows.
+- `decade` takes only two values and
+  `democracy_level` is a grouped version of
+  `demox_eiu`.
+- Europe makes up 34.5% of rows and high-democracy countries make up
+  60.6%.
+
+## Distributions
+
+```{r}
+inequality |>
+  select(demox_eiu, income_per_person, invest_percent_gdp, tax_percent_gdp, gini_index) |>
+  pivot_longer(everything(), names_to = "feature", values_to = "value") |>
+  ggplot(aes(value)) +
+  geom_histogram(bins = 30, fill = "khaki4", colour = "white") +
+  facet_wrap(~ feature, scales = "free", ncol = 3) +
+  scale_x_continuous(labels = label_number(big.mark = ",")) +
+  labs(title = "Distribution of every continuous feature", x = NULL, y = "Count") +
+  theme_minimal(base_size = 12)
+```
+
+```{r}
+inequality |>
+  select(continent, democracy_level) |>
+  pivot_longer(everything(), names_to = "feature", values_to = "level") |>
+  count(feature, level) |>
+  ggplot(aes(x = fct_reorder(level, n), y = n)) +
+  geom_col(fill = "steelblue4") +
+  coord_flip() +
+  facet_wrap(~ feature, scales = "free_y") +
+  labs(title = "Level frequencies for every categorical feature", x = NULL, 
+       y = "Count") +
+  theme_minimal(base_size = 12)
+```
+
+Income per person is right-skewed with a long tail, so it is better
+on a log scale. The Gini index is slightly right-skewed and the
+democracy index is skewed left. Investment and tax revenue are roughly
+bell-shaped with a few extreme values on both ends. Europe and
+high-democracy countries make up most of the rows.
+
+## Missing Values
+
+```{r}
+tibble(
+  feature   = names(inequality),
+  n_missing = map_int(inequality, ~ sum(is.na(.x)))
+) |>
+  filter(n_missing > 0)
+```
+
+```{r}
+inequality |>
+  count(country, name = "years_observed") |>
+  count(years_observed, name = "countries")
+```
+
+There are no explicit NAs, but only 74 of the 138 countries appear in
+all 11 years. The other 64 are missing between 1 and 10 years.
+
+```{r}
+inequality |>
+  filter(invest_percent_gdp == 0) |>
+  select(country, year, invest_percent_gdp)
+```
+
+```{r}
+inequality |>
+  filter(gini_index == 40) |>
+  count(country, sort = TRUE)
+```
+
+Two values stand in for missing data. Ethiopia reports investment of
+exactly 0% of GDP for 2006-2010, which is not possible for a real
+economy. The Gini index is exactly 40.0 in every year for Bahrain,
+Equatorial Guinea, Kuwait, Oman, Qatar, and the United Arab Emirates,
+while every other country’s Gini changes over time. These six countries
+have no published Gini estimates, so 40.0 is a placeholder. Since Gini
+is our target, these rows are missing the target.
+
+## Irregular Cardinality
+
+```{r}
+tibble(
+  feature     = names(inequality),
+  type        = map_chr(inequality, ~ class(.x)[1]),
+  cardinality = map_int(inequality, ~ dplyr::n_distinct(.x, na.rm = TRUE))
+) |>
+  mutate(
+    verdict = case_when(
+      cardinality == 1                     ~ "Cardinality 1 - remove",
+      cardinality == nrow(inequality)      ~ "Cardinality = n - identifier",
+      type != "factor" & cardinality == 2  ~ "Numeric but binary - recode as factor",
+      type != "factor" & cardinality <= 10 ~ "Low cardinality - count/ratio, verify",
+      type == "factor" & cardinality > 50  ~ "Over 50 levels - note in the plan",
+      TRUE                                 ~ "As expected"
+    )
+  ) |>
+  kable(caption = "Cardinality audit")
+```
+
+```{r}
+inequality |>
+  group_by(democracy_level) |>
+  summarise(min_eiu = min(demox_eiu), max_eiu = max(demox_eiu))
+```
+
+`decade` has only two values and is determined by
+`year`, so it adds nothing. `democracy_level` is
+`demox_eiu` cut at 40 and 60, so it should not be used to
+predict `demox_eiu`. `country` has over 50 levels
+because it is the identifier.
+
+## Logical Bounds
+
+```{r}
+bounds <- tribble(
+  ~feature,               ~lower,  ~upper,
+  "demox_eiu",                 0,     100,
+  "income_per_person",         1,     2e5,
+  "invest_percent_gdp",        1,     100,
+  "tax_percent_gdp",           0,      50,
+  "gini_index",                0,     100
+)
+
+inequality |>
+  select(all_of(bounds$feature)) |>
+  pivot_longer(everything(), names_to = "feature", values_to = "value") |>
+  drop_na(value) |>
+  left_join(bounds, by = "feature") |>
+  group_by(feature) |>
+  summarise(observed_min = min(value),
+            observed_max = max(value),
+            n_violations = sum(value < first(lower) | value > first(upper)),
+            .groups = "drop") |>
+  filter(n_violations > 0) |>
+  kable(caption = "Features violating their logical bounds")
+```
+
+```{r}
+inequality |>
+  filter(tax_percent_gdp > 50) |>
+  select(country, year, tax_percent_gdp)
+```
+
+```{r}
+inequality |>
+  filter(country == "Malta") |>
+  select(country, year, tax_percent_gdp)
+```
+
+The investment violations are Ethiopia’s zeros. Malta’s tax revenue
+is 60-63% of GDP in 2006 and 2007 and then about 26% every year after,
+so those two values are errors. Lesotho is above 50% in some years but
+stays between 34% and 58% throughout, so its values are consistent and
+likely real.
+
+## Outliers
+
+```{r}
+inequality |>
+  select(demox_eiu, income_per_person, invest_percent_gdp, tax_percent_gdp, gini_index) |>
+  pivot_longer(everything(), names_to = "feature", values_to = "value") |>
+  group_by(feature) |>
+  summarise(median  = median(value),
+            q3      = unname(quantile(value, 0.75)),
+            max     = max(value),
+            .groups = "drop") |>
+  mutate(gap_med_q3  = q3 - median,
+         gap_q3_max  = max - q3,
+         upper_ratio = if_else(gap_med_q3 > 0, gap_q3_max / gap_med_q3, Inf)) |>
+  arrange(desc(upper_ratio)) |>
+  kable(digits = 1, format.args = list(big.mark = ","),
+        caption = "Quartile gaps: is the maximum unusually far out?")
+```
+
+```{r}
+inequality |>
+  select(income_per_person, invest_percent_gdp, tax_percent_gdp, gini_index) |>
+  pivot_longer(everything(), names_to = "feature", values_to = "value") |>
+  ggplot(aes(y = value)) +
+  geom_boxplot(fill = "khaki4", outlier.colour = "firebrick", outlier.alpha = 0.5) +
+  facet_wrap(~ feature, scales = "free_y", ncol = 4) +
+  scale_y_continuous(labels = label_number(big.mark = ",")) +
+  labs(title = "Box plots of the numeric features", x = NULL, y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(axis.text.x = element_blank())
+```
+
+Investment, tax revenue, and income per person all have maximums far
+beyond their upper quartile. The largest investment and income values
+belong to Bhutan and Qatar and match what is known about those
+countries, so they are valid outliers that we keep. The largest tax
+values are Malta’s errors from the logical bounds check.
+
+## Repeated Measurements
+
+```{r}
+inequality |>
+  group_by(country) |>
+  summarise(country_mean = mean(gini_index), within_sd = sd(gini_index)) |>
+  summarise(sd_between_countries = sd(country_mean),
+            median_sd_within     = median(within_sd, na.rm = TRUE))
+```
+
+The Gini index varies by about 8 points between countries but less
+than 1 point within a typical country, because inequality surveys are
+not run every year. Rows from the same country are closely related, so
+when we split the data for modeling we keep all of a country’s years
+together.
+
+# Data Issues and Proposed Handling
+
+| Feature | Data Quality Issue | Kind | Potential Handling Strategy |
+|---|---|---|---|
+| gini_index | 6 countries (46 rows) have a placeholder Gini of 40.0 | Invalid | Remove these rows |
+| invest_percent_gdp | Ethiopia 2006–2010 recorded as 0 | Invalid | Set to NA, add missing indicator, impute with country median |
+| tax_percent_gdp | Malta 2006–2007 recorded as 60–63% | Invalid | Set to NA, add missing indicator, impute with country median |
+| tax_percent_gdp | Lesotho is 34–58% in every year | Valid | Keep |
+| income_per_person | Strong right skew | Valid | Keep; use log income |
+| invest_percent_gdp | High outliers | Valid | Keep |
+| decade | Determined by year | Redundant | Remove |
+| democracy_level | Grouped version of demox_eiu | Redundant | Use for grouping only |
+| country | 138 levels; identifier | Not a feature | Use only to group rows |
+| gini_index | Nearly constant within each country | Valid | Split training and test sets by country |
+| All features | 64 countries missing 1–10 years | Missing rows | Keep as is |
+
+Missing values are imputed with each country’s own median, since a
+country’s other years are a better estimate than the median across all
+countries.
+
+```{r}
+placeholder_countries <- inequality |>
+  filter(gini_index == 40) |>
+  count(country) |>
+  filter(n >= 5) |>
+  pull(country)
+
+ineq_clean <- inequality |>
+  # 1. Remove rows with a placeholder target
+  filter(!country %in% placeholder_countries) |>
+  droplevels() |>
+  # 2. Set invalid values to NA
+  mutate(
+    invest_percent_gdp = na_if(invest_percent_gdp, 0),
+    tax_percent_gdp    = if_else(country == "Malta" & year <= 2007, NA_real_, 
+                                 tax_percent_gdp)
+  ) |>
+  # 3. Record missingness before imputing
+  mutate(
+    invest_was_missing = as.integer(is.na(invest_percent_gdp)),
+    tax_was_missing    = as.integer(is.na(tax_percent_gdp))
+  ) |>
+  # 4. Impute with each country's median
+  group_by(country) |>
+  mutate(
+    invest_percent_gdp = replace_na(invest_percent_gdp, median(invest_percent_gdp, 
+                                                               na.rm = TRUE)),
+    tax_percent_gdp    = replace_na(tax_percent_gdp,    median(tax_percent_gdp,    
+                                                               na.rm = TRUE))
+  ) |>
+  ungroup() |>
+  # 5. Log income, order levels, and add income tiers for grouping
+  mutate(
+    log_income      = log(income_per_person),
+    democracy_level = factor(democracy_level, levels = c("Low", "Medium", "High")),
+    continent       = fct_relevel(continent, "Europe"),
+    income_tier     = factor(ntile(income_per_person, 3),
+                             labels = c("Low income", "Middle income", "High income"))
+  ) |>
+  # 6. Drop what carries no information
+  select(-decade)
+
+tibble(
+  feature     = names(ineq_clean),
+  type        = map_chr(ineq_clean, ~ class(.x)[1]),
+  pct_missing = map_dbl(ineq_clean, ~ 100 * mean(is.na(.x))),
+  cardinality = map_int(ineq_clean, ~ dplyr::n_distinct(.x, na.rm = TRUE)),
+  min = map_dbl(ineq_clean, ~ if (is.numeric(.x)) min(.x, na.rm = TRUE) else NA_real_),
+  max = map_dbl(ineq_clean, ~ if (is.numeric(.x)) max(.x, na.rm = TRUE) else NA_real_)
+) |>
+  kable(digits = 1, format.args = list(big.mark = ","),
+        caption = "Post-plan quality check on the cleaned data")
+```
+
+The cleaned data has 1,188 rows covering 132 countries, with no
+missing or impossible values. All questions below use
+`ineq_clean`.
+
+# Creator: Tatum Mellor
+
+### Q1: Do countries with higher tax revenue as a percentage of GDP tend
+to have lower income inequality?
+
+```{r}
+ggplot(ineq_clean, aes(x = tax_percent_gdp, y = gini_index)) +
+  geom_point(alpha = 0.3, color = "steelblue4") +
+  geom_smooth(color = "firebrick", se = FALSE) +
+  labs(title = "Higher tax revenue is barely related to inequality",
+       x = "Tax revenue (% of GDP)", y = "Gini index")
+```
+
+```{r}
+cor(ineq_clean$tax_percent_gdp, ineq_clean$gini_index)
+```
+
+Tax revenue has almost no linear relationship with the Gini index (r
+= -0.03). Countries that collect 10% of GDP in taxes and countries that
+collect 40% show the same range of inequality, and the trend line moves
+up and down without a clear direction. The rise on the far right comes
+from a few high-tax countries such as Lesotho. The points do form
+clusters, though, which suggests the relationship may differ between
+groups of countries even if it is flat overall.
+
+### Q2: Does the relationship between investment as a percentage of GDP
+and income inequality differ across countries with different levels of
+GDP per capita?
+
+```{r}
+ggplot(ineq_clean, aes(x = invest_percent_gdp, y = gini_index)) +
+  geom_point(alpha = 0.3) +
+  geom_smooth(color = "firebrick", se = FALSE) +
+  facet_wrap(~ income_tier) +
+  labs(title = "Investment is not related to inequality at any income level",
+       x = "Investment (% of GDP)", y = "Gini index")
+```
+
+```{r}
+ineq_clean |>
+  group_by(income_tier) |>
+  summarise(r = cor(invest_percent_gdp, gini_index))
+```
+
+Investment is not meaningfully related to inequality in any income
+tier, with correlations between -0.12 and -0.03, and the trend lines
+wiggle without a consistent direction in all three panels. The bigger
+difference is between the panels: high-income countries have lower Gini
+values regardless of how much they invest. Investment as a share of GDP
+may be too broad a measure to show a link with inequality, since it
+combines very different types of spending.
+
+# Interpreter: Yuqi Shu
+
+### Q1: Do countries with higher GDP per capita tend to have higher
+levels of investment as a percentage of GDP?
+
+```{r}
+q1_r <- cor(ineq_clean$income_per_person,
+            ineq_clean$invest_percent_gdp,
+            use = "complete.obs")
+
+ggplot(ineq_clean, aes(x = income_per_person, y = invest_percent_gdp)) +
+  geom_point(alpha = 0.3, color = "steelblue4") +
+  geom_smooth(color = "firebrick", se = FALSE) +
+  scale_x_continuous(labels = scales::dollar) +
+  labs(
+    title = "Richer countries do not invest a larger share of GDP",
+    x = "Income per person (USD)",
+    y = "Investment (% of GDP)"
+  )
+```
+
+```{r}
+q1_r
+```
+
+The scatterplot shows a weak negative relationship between income per
+person and investment as a percentage of GDP (r = -0.12). The trend line
+is nearly flat and the observations are widely scattered, suggesting
+that higher-income countries do not necessarily have higher investment
+shares of GDP.
+
+### Q2: How does income inequality differ among countries with low,
+medium, and high levels of democracy?
+
+```{r}
+q2_summary <- ineq_clean |>
+  group_by(democracy_level) |>
+  summarise(
+    `Country-years` = n(),
+    `Mean Gini` = round(mean(gini_index, na.rm = TRUE), 1),
+    `Median Gini` = round(median(gini_index, na.rm = TRUE), 1),
+    .groups = "drop"
+  )
+knitr::kable(q2_summary, caption = "Gini index by democracy level")
+```
+
+```{r}
+ggplot(ineq_clean, aes(x = democracy_level, y = gini_index, fill = democracy_level)) +
+  geom_boxplot(alpha = 0.6) +
+  labs(
+    title = "Inequality is similar across democracy levels",
+    x = "Democracy level", y = "Gini index"
+  )
+```
+
+Countries with high democracy levels have the lowest median Gini
+index (34.7), followed by medium (36.4) and low democracy levels (38.6).
+However, the distributions overlap considerably, and the mean Gini
+values are relatively similar across groups, suggesting that democracy
+level alone may not explain differences in income inequality.
+
+### Q3: How does GDP per capita relate to income inequality across
+countries?
+
+```{r}
+q3_r <- cor(ineq_clean$income_per_person,
+            ineq_clean$gini_index,
+            use = "complete.obs")
+
+ggplot(ineq_clean, aes(x = income_per_person, y = gini_index)) +
+  geom_point(alpha = 0.3, color = "steelblue4") +
+  geom_smooth(color = "firebrick", se = FALSE) +
+  scale_x_continuous(labels = scales::dollar) +
+  labs(
+    title = "Richer countries tend to be more equal",
+    x = "Income per person (USD)",
+    y = "Gini index"
+  )
+```
+
+```{r}
+q3_r
+```
+
+The scatterplot shows a moderate negative relationship between income
+per person and the Gini index (r = -0.39). Countries with higher income
+per person generally tend to have lower income inequality: the trend
+line stays around 40 until about 15,000 dollars per person, drops to
+about 32 by 25,000 dollars, and levels off after that. Substantial
+variation remains, particularly among lower-income countries.
+
+# Orator: Audrey Drabenstott
+
+### Q1: Does the relationship between GDP per capita and income
+inequality vary across countries with different levels of
+democracy?
+
+```{r}
+ggplot(ineq_clean, aes(x = income_per_person, y = gini_index)) +
+  geom_point(alpha = 0.3, color = "steelblue4") +
+  geom_smooth(color = "firebrick", se = FALSE) +
+  facet_wrap(~ democracy_level) +
+  scale_x_log10(labels = label_dollar()) +
+  labs(title = "Richer countries are more equal at low and high democracy levels",
+       x = "Income per person (USD, log scale)", y = "Gini index")
+```
+
+```{r}
+ineq_clean |>
+  group_by(democracy_level) |>
+  summarise(r = cor(income_per_person, gini_index))
+```
+
+For both low and high democracy countries, there is an r value of
+roughly -0.5, indicating a negative relationship between income per
+person and Gini index. In medium-level democracy countries, there
+appears to be no strong relationship, with only a slight positive slope.
+This means that in low and high democracy countries, increased income is
+associated with lower income inequality, but in medium-level democracies
+there is no clear relationship.
+
+### Q2: How is investment associated with changes in income inequality
+over time?
+
+```{r}
+countries_5yrs <- ineq_clean |>
+  count(country) |>
+  filter(n >= 5) |>
+  pull(country)
+
+gini_invest_changes <- ineq_clean |>
+  filter(country %in% countries_5yrs) |>
+  group_by(country) |>
+  filter(year == min(year) | year == max(year)) |>
+  mutate(period = if_else(year == min(year), "start", "end")) |>
+  ungroup() |>
+  select(country, continent, period, invest_percent_gdp, gini_index) |>
+  pivot_wider(names_from = period, values_from = c(invest_percent_gdp, gini_index)) |>
+  mutate(invest_change = invest_percent_gdp_end - invest_percent_gdp_start,
+         gini_change   = gini_index_end - gini_index_start)
+
+ggplot(gini_invest_changes, aes(x = invest_change, y = gini_change)) +
+  geom_point(aes(color = continent), alpha = 0.7) +
+  geom_smooth(color = "black", se = FALSE) +
+  scale_color_brewer(palette = "Set1") +
+  labs(title = "Countries that raised investment did not become more equal",
+       x = "Change in investment (percentage points of GDP)",
+       y = "Change in Gini index", color = "Continent")
+```
+
+```{r}
+cor(gini_invest_changes$invest_change, gini_invest_changes$gini_change)
+```
+
+For the 116 countries observed in at least 5 years, the change in
+investment from the first to the last year is not related to the change
+in Gini (r = 0.06). Most countries became slightly more equal whether
+investment rose or fell, and the rise in the trend line at the far right
+comes from only a few countries. Because Gini is not measured every year
+these changes are small and partly estimated.
+
+# Deliverer: Aarush Kothapalli
+
+### Q1: Which of GDP per capita, tax revenue, and investment has the
+strongest association with income inequality?
+
+```{r}
+ineq_clean |>
+  summarise(`Income per person`   = cor(income_per_person, gini_index),
+            `Tax revenue (% GDP)` = cor(tax_percent_gdp, gini_index),
+            `Investment (% GDP)`  = cor(invest_percent_gdp, gini_index)) |>
+  pivot_longer(everything(), names_to = "Predictor", values_to = "Correlation with Gini") |>
+  arrange(desc(abs(`Correlation with Gini`))) |>
+  kable(digits = 2, caption = "Correlations between economic variables and the Gini index")
+```
+
+Income per person has the strongest association with income
+inequality, with a moderate negative correlation of approximately -0.39,
+suggesting that wealthier countries generally experience lower
+inequality. Tax revenue (-0.03) and investment (0.01) have essentially
+no linear relationship with the Gini index. These findings suggest that
+national income levels are more informative about income inequality than
+tax revenue or investment as percentages of GDP.
+
+### Q2: Based on the available data, which variables are informative
+predictors of the Gini index?
+
+```{r}
+gini_recipe_num <- recipe(gini_index ~ log_income + tax_percent_gdp + invest_percent_gdp + demox_eiu, data = ineq_clean) |>
+  step_normalize(all_numeric_predictors())
+
+gini_recipe_cont <- recipe(gini_index ~ log_income + tax_percent_gdp + invest_percent_gdp + demox_eiu + continent, data = ineq_clean) |>
+  step_normalize(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors())
+
+gini_fit_num  <- workflow() |> 
+  add_recipe(gini_recipe_num)  |> 
+  add_model(linear_reg()) |> 
+  fit(data = ineq_clean)
+gini_fit_cont <- workflow() |> 
+  add_recipe(gini_recipe_cont) |> 
+  add_model(linear_reg()) |> 
+  fit(data = ineq_clean)
+
+bind_rows(
+  predict(gini_fit_num,  new_data = ineq_clean) |> 
+    bind_cols(ineq_clean |> 
+                select(gini_index)) |>
+    rsq(truth = gini_index, estimate = .pred) |> 
+    mutate(model = "Numeric predictors only"), predict(gini_fit_cont, 
+                                                       new_data = ineq_clean) |> 
+    bind_cols(ineq_clean |> select(gini_index)) |>
+    rsq(truth = gini_index, estimate = .pred) |> 
+    mutate(model = "Numeric predictors + continent")
+) |>
+  select(model, r_squared = .estimate) |>
+  kable(digits = 2, caption = "Share of variation in the Gini index explained")
+```
+
+```{r}
+tidy(gini_fit_cont) |>
+  filter(term != "(Intercept)") |>
+  mutate(abs_est     = abs(estimate),
+         significant = if_else(p.value < 0.05, "p < 0.05", "Not significant")) |>
+  ggplot(aes(x = reorder(term, abs_est), y = estimate, fill = significant)) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_manual(values = c("p < 0.05" = "firebrick", "Not significant" = "grey70")) +
+  labs(title = "Continent is by far the strongest predictor of the Gini index",
+       x = NULL, y = "Coefficient (numeric per 1 SD; continents vs. Europe)", 
+       fill = NULL) +
+  theme_minimal()
+```
+
+The numeric predictors alone explain only 13% of the variation in the
+Gini index, but adding continent raises this to about 53%. Continent is
+by far the most informative predictor: compared with Europe, the Gini
+index is about 16 points higher in the Americas, 13 points higher in
+Africa, and 5 points higher in Asia. Tax revenue and investment are also
+statistically significant, but their effects are small, about 1 and 0.5
+Gini points per standard deviation. Log income and democracy are not
+significant once continent is included, which suggests much of the
+income effect in Q1 reflects regional differences. Because each country
+appears in several years, these p-values are likely smaller than they
+would be with fully independent observations, so we focus on the size of
+each coefficient.
+
+### Q3: Based on the available data, which variables are informative
+predictors of the EIU Democracy Index?
+
+```{r}
+demo_recipe_num <- recipe(demox_eiu ~ log_income + tax_percent_gdp + 
+                            invest_percent_gdp + gini_index, data = ineq_clean) |>
+  step_normalize(all_numeric_predictors())
+
+demo_recipe_cont <- recipe(demox_eiu ~ log_income + tax_percent_gdp + invest_percent_gdp +
+                             gini_index + continent, data = ineq_clean) |>
+  step_normalize(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors())
+
+demo_fit_num  <- workflow() |> 
+  add_recipe(demo_recipe_num) |> 
+  add_model(linear_reg()) |> 
+  fit(data = ineq_clean)
+demo_fit_cont <- workflow() |> 
+  add_recipe(demo_recipe_cont) |> 
+  add_model(linear_reg()) |> 
+  fit(data = ineq_clean)
+
+bind_rows(
+  predict(demo_fit_num,  new_data = ineq_clean) |> 
+    bind_cols(ineq_clean |> 
+                select(demox_eiu)) |>
+    rsq(truth = demox_eiu, estimate = .pred) |> 
+    mutate(model = "Numeric predictors only"),
+  predict(demo_fit_cont, new_data = ineq_clean) |> 
+    bind_cols(ineq_clean |> 
+                select(demox_eiu)) |>
+    rsq(truth = demox_eiu, estimate = .pred) |> 
+    mutate(model = "Numeric predictors + continent")
+) |>
+  select(model, r_squared = .estimate) |>
+  kable(digits = 2, caption = "Share of variation in the EIU Democracy Index explained")
+```
+
+```{r}
+tidy(demo_fit_cont) |>
+  filter(term != "(Intercept)") |>
+  mutate(abs_est     = abs(estimate),
+         significant = if_else(p.value < 0.05, "p < 0.05", "Not significant")) |>
+  ggplot(aes(x = reorder(term, abs_est), y = estimate, fill = significant)) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_manual(values = c("p < 0.05" = "firebrick", "Not significant" = "grey70")) +
+  labs(title = "Income and region predict democracy",
+       x = NULL, y = "Coefficient (numeric per 1 SD; continents vs. Europe)", fill = NULL) +
+  theme_minimal()
+```
+
+Democracy is easier to predict than inequality: the numeric
+predictors explain 52% of the variation, and adding continent raises
+this to 58%. Log income is the strongest numeric predictor, with one
+standard deviation more income linked to about 11 more points on the EIU
+scale (p < 0.001), and tax revenue adds about 2.5 points per standard
+deviation. Asian and African countries score about 11 and 6 points lower
+than European countries with similar characteristics, while investment
+and inequality are not significant. `democracy_level` is left
+out because it is a grouped version of `demox_eiu`.
+
+# Follow-up Questions
+
+### New Questions Based Off Initial Investigation
+
+- Q1: When we let ridge and lasso shrink weak predictors toward zero,
+  which predictors of the Gini index survive, and how do their
+  coefficients compare with ordinary linear regression?
+- Q2: Within each continent, are richer countries still more
+  equal?
+- Q3: Does the relationship between tax revenue and the Gini index
+  differ between high-income and low-income countries, and does modeling
+  that difference improve predictions for countries the model has not
+  seen?
+- Q4: Does inequality drop sharply above an income threshold (around
+  $20,000 per person) rather than declining steadily?
+
+### Investigation of Follow-up Questions
+
+Our group decided to investigate Q1 and Q3 in further detail.
+
+Q1 follows up on the Deliverer’s finding that continent was the only
+significant predictor of the Gini index, using the shrinkage methods
+from the regularization lecture to see which predictors hold up. Q3
+follows up on the Creator’s finding that tax revenue looked unrelated to
+inequality even though the points formed clusters.
+
+### Q1: When we let ridge and lasso shrink weak predictors toward zero,
+which predictors of the Gini index survive, and how do their
+coefficients compare with ordinary linear regression?
+
+```{r}
+# Use all country-years, but keep each country's years together
+# so no country appears in both training and test (or in two folds)
+set.seed(320)
+country_split <- group_initial_split(ineq_clean, group = country, prop = 0.80)
+country_train <- training(country_split)
+country_test  <- testing(country_split)
+
+set.seed(320)
+country_folds <- group_vfold_cv(country_train, group = country, v = 10)
+
+gini_rec <- recipe(gini_index ~ log_income + tax_percent_gdp + 
+                     invest_percent_gdp + demox_eiu + continent,
+                   data = country_train) |>
+  step_other(continent, threshold = 0.05) |>   # lump Oceania (2 countries) into "other"
+  step_dummy(all_nominal_predictors()) |>
+  step_zv(all_predictors()) |>
+  step_normalize(all_numeric_predictors())
+
+reg_metrics <- metric_set(rmse, mae, rsq)
+
+# OLS
+ols_fit <- workflow() |>
+  add_recipe(gini_rec) |>
+  add_model(linear_reg()) |>
+  fit(data = country_train)
+
+# Ridge and lasso
+glmnet_path <- 10^seq(2, -3, length.out = 120)
+
+ridge_wf <- workflow() |>
+  add_recipe(gini_rec) |>
+  add_model(linear_reg(penalty = tune(), mixture = 0) |>
+              set_engine("glmnet", path_values = glmnet_path))
+
+lasso_wf <- workflow() |>
+  add_recipe(gini_rec) |>
+  add_model(linear_reg(penalty = tune(), mixture = 1) |>
+              set_engine("glmnet", path_values = glmnet_path))
+
+ridge_tune <- tune_grid(ridge_wf, resamples = country_folds,
+                        grid = grid_regular(penalty(range = c(-3, 2)), levels = 50),
+                        metrics = reg_metrics)
+
+lasso_tune <- tune_grid(lasso_wf, resamples = country_folds,
+                        grid = grid_regular(penalty(range = c(-3, 1)), levels = 50),
+                        metrics = reg_metrics)
+
+ridge_1se <- select_by_one_std_err(ridge_tune, desc(penalty), metric = "rmse")
+lasso_1se <- select_by_one_std_err(lasso_tune, desc(penalty), metric = "rmse")
+
+final_ridge_fit <- ridge_wf |> finalize_workflow(ridge_1se) |> fit(data = country_train)
+final_lasso_fit <- lasso_wf |> finalize_workflow(lasso_1se) |> fit(data = country_train)
+```
+
+```{r}
+bind_rows(
+  tidy(ols_fit)         |> mutate(model = "OLS"),
+  tidy(final_ridge_fit) |> mutate(model = "Ridge (one-SE)"),
+  tidy(final_lasso_fit) |> mutate(model = "Lasso (one-SE)")
+) |>
+  filter(term != "(Intercept)") |>
+  select(model, term, estimate) |>
+  ggplot(aes(x = reorder(term, abs(estimate)), y = estimate, fill = model)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  coord_flip() +
+  scale_fill_manual(values = c("OLS" = "gray50", "Ridge (one-SE)" = "darkorange3",
+                               "Lasso (one-SE)" = "steelblue4")) +
+  labs(
+    title = "Same predictors, three estimators",
+    subtitle = "Ridge pulls toward zero; the lasso pulls harder and sometimes all the way",
+    x = NULL, y = "Coefficient (Gini points per 1 SD)", fill = NULL
+  ) +
+  theme_minimal() +
+  theme(legend.position = "top")
+```
+
+```{r}
+# How well does each model predict the held-out countries?
+ols_test_preds <- predict(ols_fit, new_data = country_test) |>
+  bind_cols(country_test |> select(gini_index))
+
+ridge_test_preds <- predict(final_ridge_fit, new_data = country_test) |>
+  bind_cols(country_test |> select(gini_index))
+
+lasso_test_preds <- predict(final_lasso_fit, new_data = country_test) |>
+  bind_cols(country_test |> select(gini_index))
+
+bind_rows(
+  ols_test_preds   |> reg_metrics(truth = gini_index, estimate = .pred) |> mutate(model = "OLS"),
+  ridge_test_preds |> reg_metrics(truth = gini_index, estimate = .pred) |> mutate(model = "Ridge (one-SE)"),
+  lasso_test_preds |> reg_metrics(truth = gini_index, estimate = .pred) |> mutate(model = "Lasso (one-SE)")
+) |>
+  select(model, .metric, .estimate) |>
+  pivot_wider(names_from = .metric, values_from = .estimate) |>
+  arrange(rmse) |>
+  kable(digits = 2, caption = "Test-set performance on countries the models never saw")
+```
+
+The bar chart shows that all three models agree the Americas and
+Africa indicators are the strongest predictors of higher inequality. The
+lasso keeps only those two and sets tax revenue, investment, democracy,
+and Asia to zero, while ridge keeps every predictor but shrinks them. On
+the 30 held-out countries, OLS predicts best (RMSE 6.2), but the lasso
+is close (RMSE 6.7) using only continent, so the other variables add
+little once continent is known.
+
+### Q3: Does the relationship between tax revenue and the Gini index
+differ between high-income and low-income countries?
+
+```{r}
+# tax revenue vs. inequality within each income tier
+ggplot(ineq_clean, aes(x = tax_percent_gdp, y = gini_index)) +
+  geom_point(alpha = 0.3, color = "steelblue4") +
+  geom_smooth(method = "lm", color = "firebrick", se = FALSE) +
+  facet_wrap(~ income_tier) +
+  labs(title = "Higher taxes go with lower inequality only in high-income countries",
+       x = "Tax revenue (% of GDP)", y = "Gini index")
+```
+
+```{r}
+ineq_clean |>
+  group_by(income_tier) |>
+  summarise(r = cor(tax_percent_gdp, gini_index))
+```
+
+```{r}
+# Same country-based training and test sets as Q1
+tax_fit <- linear_reg() |> fit(gini_index ~ tax_percent_gdp + income_tier,
+                               data = country_train)
+tax_int_fit  <- linear_reg() |> fit(gini_index ~ tax_percent_gdp * income_tier,
+                                    data = country_train)
+tax_cont_fit <- linear_reg() |> fit(gini_index ~ tax_percent_gdp + income_tier +
+                                      continent, data = country_train)
+tax_int_cont_fit <- linear_reg() |> fit(gini_index ~ tax_percent_gdp * income_tier +
+                                          continent, data = country_train)
+
+bind_rows(
+  predict(tax_fit, new_data = country_test) |> bind_cols(country_test |> 
+                                                           select(gini_index)) |>
+    reg_metrics(truth = gini_index, estimate = .pred) |> 
+    mutate(model = "Tax + income tier"),
+  predict(tax_int_fit, new_data = country_test) |> bind_cols(country_test |> select(gini_index)) |>
+    reg_metrics(truth = gini_index, estimate = .pred) |> 
+    mutate(model = "Tax x income tier"),
+  predict(tax_cont_fit, new_data = country_test) |> bind_cols(country_test |> select(gini_index)) |>
+    reg_metrics(truth = gini_index, estimate = .pred) |> 
+    mutate(model = "Tax + income tier + continent"),
+  predict(tax_int_cont_fit, new_data = country_test) |> bind_cols(country_test |> select(gini_index)) |>
+    reg_metrics(truth = gini_index, estimate = .pred) |> 
+    mutate(model = "Tax x income tier + continent")
+) |>
+  select(model, .metric, .estimate) |>
+  pivot_wider(names_from = .metric, values_from = .estimate) |>
+  kable(digits = 2, caption = "Test-set performance with and without the tax x income tier interaction")
+```
+
+```{r}
+tidy(tax_int_fit) |>
+  kable(digits = 3, caption = "Interaction model: how the tax slope changes by income tier")
+```
+
+The scatter plots show that the tax relationship reverses with income
+level: higher tax revenue goes with lower inequality in high-income
+countries (r = -0.29) but higher inequality in low- (r = 0.26) and
+middle-income (r = 0.17) countries. These opposite patterns cancel out
+when all countries are pooled, which explains the Creator’s Q1. Adding a
+tax by income tier interaction improves predictions on the held-out
+countries without continent (R-squared 0.30 to 0.35), but not once
+continent is included (0.58 vs. 0.57).
+
+# Summary
+
+From the data, we learned that a number of variables have no
+meaningful relationship to the Gini index. For example, it was
+surprising that tax revenue and investment had no apparent relationship
+with the Gini index. We also found a weak relationship between democracy
+level and the Gini index, and a moderate negative relationship between
+income per person and the Gini index (r = -0.39). However, the most
+informative predictor of the Gini index was continent, suggesting strong
+regional differences. The data also had some unusual values: six
+countries had a Gini index of exactly 40.0 in every year, which was a
+placeholder for missing data, and Ethiopia reported 0% investment for
+five years, so we removed or corrected these before our analysis. Based
+on our findings, we wanted to delve further into taxation and the Gini
+index to find out why they were so uncorrelated, which came from the
+Creator’s first question. Additionally, the Deliverer’s question on
+predictors of the Gini index led us to look more closely at which
+predictors hold up once continent is included. Our decision was also in
+line with our final goal of solving the business problem. Knowing which
+variables predict the Gini index can help businesses when they are
+attempting an international market expansion to a new country.
+
+From investigating the follow-up questions, we learned two things.
+These questions were worth investigating because they dig deeper into
+which variables actually predict the Gini index and explain why tax
+revenue looked unrelated to inequality. In the first question, we fit
+ordinary linear regression, ridge, and lasso models with the same
+predictors on all country-years, keeping each country’s years together,
+compared their coefficients in a bar chart, and tested them on countries
+the models had never seen. The lasso kept only the Americas and Africa
+indicators and dropped tax revenue, investment, democracy, and the Asia
+indicator, yet it predicted the held-out countries almost as well as OLS
+(RMSE 6.7 versus 6.2), so continent is the strongest predictor and the
+economic and political variables add little once it is known. In the
+second question, we used scatter plots of tax revenue and the Gini index
+split by income level and fit regression models with and without a tax
+by income tier interaction. Higher tax revenue goes with lower
+inequality in high-income countries but with higher inequality in low-
+and middle-income countries, and the interaction model improved
+predictions for new countries when continent was left out, but not once
+continent was included. These results suggest that our final models
+should be built around continent, with the tax and income interaction as
+a candidate to test further.
