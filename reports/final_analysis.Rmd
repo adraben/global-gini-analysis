@@ -1,0 +1,814 @@
+---
+title: "Where Inequality Lives: Predicting the Gini Index Across Countries"
+author: "STOR 320.02 Group 3"
+date: "2026-12-02"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.align = "center", fig.width = 9, fig.height = 5)
+library(tidyverse)
+library(tidymodels)
+library(discrim)
+library(janitor)
+library(scales)
+library(knitr)
+select <- dplyr::select   # MASS (used by LDA/QDA) also has a select()
+
+# One color scheme for every figure
+main_col   <- "steelblue4"
+accent_col <- "firebrick"
+# Highlight the best value in a column green (and bold), like the lecture tables
+bold_best <- function(x, best) {
+  if_else(x == best,
+          paste0('<span style="display: block; background-color: #DFF0D8; font-weight: bold; padding: 0 6px;">',
+                 number(x, accuracy = 0.01), '</span>'),
+          number(x, accuracy = 0.01))
+}
+
+continent_cols <- c("Europe" = "#4E79A7", "Africa" = "#E15759", "Americas" = "#F28E2B",
+                    "Asia" = "#59A14F", "Oceania" = "#B07AA1")
+```
+
+```{r data-cleaning}
+# Import and clean exactly as in the EDA
+inequality <- read_csv("../data/combined_final_last_10_years copy.csv") |>
+  clean_names() |>
+  mutate(across(where(is.character), as.factor))
+
+placeholder_countries <- inequality |>
+  filter(gini_index == 40) |>
+  count(country) |>
+  filter(n >= 5) |>
+  pull(country)
+
+ineq_clean <- inequality |>
+  filter(!country %in% placeholder_countries) |>
+  mutate(
+    invest_percent_gdp = na_if(invest_percent_gdp, 0),
+    tax_percent_gdp    = if_else(country == "Malta" & year <= 2007, NA_real_, tax_percent_gdp)
+  ) |>
+  group_by(country) |>
+  mutate(
+    invest_percent_gdp = replace_na(invest_percent_gdp, median(invest_percent_gdp, na.rm = TRUE)),
+    tax_percent_gdp    = replace_na(tax_percent_gdp,    median(tax_percent_gdp,    na.rm = TRUE))
+  ) |>
+  ungroup() |>
+  mutate(
+    log_income      = log(income_per_person),
+    continent       = factor(continent, levels = c("Europe", "Africa", "Americas", "Asia", "Oceania")),
+    income_tier     = factor(ntile(income_per_person, 3),
+                             labels = c("Low income", "Middle income", "High income")),
+    high_inequality = factor(if_else(gini_index >= 40, "Yes", "No"), levels = c("No", "Yes"))
+  ) |>
+  select(-decade)
+
+# One country-based split for both questions: no country is in both sets
+set.seed(320)
+country_split <- group_initial_split(ineq_clean, group = country, prop = 0.80)
+country_train <- training(country_split)
+country_test  <- testing(country_split)
+
+set.seed(320)
+country_folds <- group_vfold_cv(country_train, group = country, v = 10)
+```
+
+```{css, echo = FALSE}
+td:first-child, .nowrap td { white-space: nowrap; }
+```
+
+> **Reproducibility Note:** This analysis was reconstructed from the original project source code and submitted research report. Minor differences in model performance may arise from reconstructed tuning configurations and software versions. The original submitted report is preserved separately.
+
+# INTRODUCTION
+
+Imagine you are a retailer deciding where to open your next international store. Two countries can have the same average income and still be completely different markets. In one, most families sit in a broad middle class; in the other, a small elite holds most of the income while most households get by on very little. The number that separates these two worlds is the Gini index, which scores income inequality from 0 (everyone earns the same) to 100 (one person earns everything). It shapes what people can afford, what prices a market will bear, and how stable a country is likely to be. The problem is that the Gini index is expensive to measure. It requires a national household survey; many countries run one only every few years, and some have never published one at all. If inequality could be predicted from numbers that are published every year, such as income, tax revenue, investment, and democracy scores, businesses and policymakers could estimate it for any country at any time.
+
+Our exploratory analysis surprised us. Tax revenue and investment had almost no overall relationship with inequality, even though they are two of the main factors governments use to shape their economies. A country’s **continent**, however, explained far more than any economic variable. That finding raised two questions that we answer in this paper.
+
+**Question 1: Which characteristics (income, taxes, investment, democracy, or continent) actually predict a country’s Gini index, and how accurately can any model predict inequality for a country it has never seen?** We compare fifteen different models, from ordinary linear regression, shrinkage, and dimension reduction to decision trees and tree ensembles, support vector machines, a neural network, and k-nearest neighbors, and test all of them on countries that were kept completely hidden during training. If every method agrees on the same few predictors, we can be confident those predictors matter. If no method predicts well, that is a warning to anyone who wants to estimate inequality from economic data alone.
+
+**Question 2: Can we identify countries that cross the “alert line” of high inequality (a Gini index of 40 or more), and does tax revenue help once we account for how rich a country is?** UN-Habitat describes a Gini of 40 as an international alert line. Above it, inequality is associated with social and political instability. A business screening new markets, or an aid agency deciding where to focus, often needs a yes-or-no flag more than an exact number. Our exploratory analysis also suggested that taxes work in opposite directions in rich and poor countries, which would explain why tax revenue looked useless overall. We test that idea directly by comparing classification models with and without a tax-by-income interaction, keeping **continent** in every baseline model so the interaction has to explain something that **continent** does not, and we report how uncertain that interaction is. Together, these questions tell us not only whether inequality can be predicted, but what kind of information it takes.
+
+# DATA
+
+The data comes from the "GapMinder - Income Inequality" dataset posted on Kaggle by user psterk. Kaggle only hosts the file; the values were compiled from Gapminder, a Swedish non-profit that assembles country-level statistics from international agencies. The democracy scores come from the Economist Intelligence Unit (EIU) Democracy Index, and the income, investment, tax, and inequality figures are based on World Bank and Gapminder estimates. The original file has 1,234 rows covering 138 countries from 2006 to 2016. Each observation is one country in one year, so the data is a sample of the world's countries observed annually over about a decade. It is not a sample of people: every row summarizes an entire national population.
+
+The variables used in this paper are:
+
+- **gini_index** (outcome): a measure of how unequally income is shared among a country's households, from 0 (everyone earns the same) to 100 (one person earns everything).
+- **high_inequality** (outcome for Question 2): "Yes" when **gini_index** is 40 or higher, the level UN-Habitat calls an international "alert line" for inequality, and "No" otherwise.
+- **income_per_person**: GDP per person, adjusted for inflation and for differences in prices between countries. It measures how rich a country is on average; we use its log (**log_income**) because it is strongly right-skewed.
+- **tax_percent_gdp**: tax revenue collected by the central government as a percentage of GDP. It measures how much the government collects, not who pays it or how it is spent.
+- **invest_percent_gdp**: spending on new long-lasting assets, such as factories, machinery, roads, and buildings, as a percentage of GDP.
+- **demox_eiu**: the Economist Intelligence Unit's Democracy Index on a 0-100 scale, which rates a country's elections, civil liberties, political participation, political culture, and how well its government functions. Scores of 80 and above are "full democracies" and scores below 40 are "authoritarian regimes."
+- **continent**: the country's region (Africa, the Americas, Asia, Europe, or Oceania).
+- **income_tier**: a variable we created that splits country-years into three equal-sized groups (low, middle, and high income) by **income_per_person**, to test whether the effect of taxes depends on a country's wealth.
+
+Before modeling, we corrected the problems found in our data quality report. Six countries (Bahrain, Equatorial Guinea, Kuwait, Oman, Qatar, and the United Arab Emirates) had a Gini index of exactly 40.0 in every year, a placeholder for missing data, so we removed them. Ethiopia's investment of 0% of GDP and Malta's 2006-2007 tax revenue of over 60% of GDP were impossible values, so we replaced them with each country's own median. The cleaned data has 1,188 observations from 132 countries. Because a country's Gini index barely changes from year to year, rows from the same country are closely related. To keep our results honest, we split the data by country: 102 countries (945 rows) were used to train every model, and the remaining 30 countries (243 rows) were sealed away and used only once, to score the final models.
+
+```{r data-table}
+var_info <- tribble(
+  ~variable,            ~Description,                                  ~Source,
+  "gini_index",         "Income inequality, 0 (equal) to 100 (unequal)", "World Bank surveys, gaps filled by Gapminder",
+  "tax_percent_gdp",    "Central government tax revenue (% of GDP)",   "World Bank",
+  "invest_percent_gdp", "Gross capital formation (% of GDP)",          "World Bank",
+  "demox_eiu",          "EIU Democracy Index, rescaled to 0-100",       "Economist Intelligence Unit via Gapminder",
+  "income_per_person",  "GDP per person (PPP, inflation-adjusted $)",  "Gapminder"
+)
+
+ineq_clean |>
+  select(all_of(var_info$variable)) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "value") |>
+  group_by(variable) |>
+  summarise(Mean = mean(value), `Std. Dev.` = sd(value), Min = min(value),
+            Median = median(value), Max = max(value)) |>
+  left_join(var_info, by = "variable") |>
+  mutate(variable = factor(variable, levels = var_info$variable)) |>
+  arrange(variable) |>
+  select(Variable = variable, Description, Source, Mean:Max) |>
+  kable(digits = 1, format.args = list(big.mark = ","),
+        caption = "Table 1. Summary of the numeric variables used in this paper (1,188 country-years)")
+```
+
+Table 1 shows that the typical country-year has a Gini index in the high 30s, but the range is wide, from `r round(min(ineq_clean$gini_index), 1)` in the most equal European countries to `r round(max(ineq_clean$gini_index), 1)` in southern Africa. Income per person ranges from about \$`r format(min(ineq_clean$income_per_person), big.mark = ",")` to \$`r format(max(ineq_clean$income_per_person), big.mark = ",")`, which is why we use it on a log scale. In the cleaned data, `r percent(mean(ineq_clean$high_inequality == "Yes"), accuracy = 1)` of country-years are at or above the alert line of 40.
+
+```{r data-map, fig.height = 5.5}
+# Match our country names to the names used by the world map
+country_gini <- ineq_clean |>
+  group_by(country) |>
+  summarise(avg_gini = mean(gini_index)) |>
+  mutate(region = case_when(
+    country == "Congo, Dem. Rep." ~ "Democratic Republic of the Congo",
+    country == "Congo, Rep."      ~ "Republic of Congo",
+    country == "Cote d'Ivoire"    ~ "Ivory Coast",
+    country == "Kyrgyz Republic"  ~ "Kyrgyzstan",
+    country == "Lao"              ~ "Laos",
+    country == "Slovak Republic"  ~ "Slovakia",
+    country == "United Kingdom"   ~ "UK",
+    country == "United States"    ~ "USA",
+    TRUE                          ~ as.character(country)
+  ))
+
+map_data("world") |>
+  filter(region != "Antarctica") |>
+  left_join(country_gini, by = "region") |>
+  ggplot(aes(x = long, y = lat, group = group, fill = avg_gini)) +
+  geom_polygon(color = "white", linewidth = 0.1) +
+  coord_quickmap() +
+  scale_fill_gradient(low = "#DCE6F2", high = accent_col, na.value = "grey85",
+                      name = "Average Gini index, 2006-2016") +
+  labs(title = "Figure 1. Inequality is concentrated in the Americas and southern Africa",
+       subtitle = "Grey countries are not in the cleaned data",
+       caption = "Source: Gapminder via Kaggle") +
+  theme_void(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"), legend.position = "bottom",
+        legend.key.width = unit(1.5, "cm"))
+```
+
+```{r data-box, fig.height = 4.5}
+ineq_clean |>
+  ggplot(aes(x = fct_reorder(continent, gini_index), y = gini_index, fill = continent)) +
+  geom_boxplot(alpha = 0.8, show.legend = FALSE) +
+  geom_hline(yintercept = 40, linetype = "dashed", color = accent_col) +
+  annotate("text", x = 0.6, y = 41.5, label = "Alert line (Gini = 40)", hjust = 0,
+           color = accent_col, size = 3.8) +
+  scale_fill_manual(values = continent_cols) +
+  labs(title = "Figure 2. The Americas sit almost entirely above the alert line",
+       x = NULL, y = "Gini index") +
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+Figures 1 and 2 show the pattern that motivated our questions. Inequality is not scattered randomly across the globe: `r percent(mean(ineq_clean$gini_index[ineq_clean$continent == "Americas"] >= 40), accuracy = 1)` of country-years in the Americas are above the alert line, about two-thirds of African country-years are above it, and Europe is almost entirely below it (`r percent(mean(ineq_clean$gini_index[ineq_clean$continent == "Europe"] >= 40), accuracy = 1)`). The question is whether these regional differences are a stand-in for economics, such as income, taxes, and investment, or whether they capture something the economic variables miss.
+
+# RESULTS
+
+## Question 1: What predicts the Gini index?
+
+```{r q1-models}
+reg_metrics <- metric_set(rmse, mae, rsq)
+
+gini_rec <- recipe(gini_index ~ log_income + tax_percent_gdp + invest_percent_gdp +
+                     demox_eiu + continent, data = country_train) |>
+  step_other(continent, threshold = 0.05) |>   # Oceania (2 countries) becomes "other"
+  step_dummy(all_nominal_predictors()) |>
+  step_zv(all_predictors()) |>
+  step_normalize(all_numeric_predictors())
+
+n_pred <- ncol(bake(prep(gini_rec), new_data = NULL)) - 1
+
+# OLS
+ols_fit <- workflow() |>
+  add_recipe(gini_rec) |>
+  add_model(linear_reg()) |>
+  fit(data = country_train)
+
+# Ridge, lasso, elastic net
+glmnet_path <- 10^seq(2, -3, length.out = 120)
+
+ridge_wf <- workflow() |>
+  add_recipe(gini_rec) |>
+  add_model(linear_reg(penalty = tune(), mixture = 0) |>
+              set_engine("glmnet", path_values = glmnet_path))
+
+lasso_wf <- workflow() |>
+  add_recipe(gini_rec) |>
+  add_model(linear_reg(penalty = tune(), mixture = 1) |>
+              set_engine("glmnet", path_values = glmnet_path))
+
+enet_wf <- workflow() |>
+  add_recipe(gini_rec) |>
+  add_model(linear_reg(penalty = tune(), mixture = tune()) |>
+              set_engine("glmnet", path_values = glmnet_path))
+
+ridge_tune <- tune_grid(ridge_wf, resamples = country_folds,
+                        grid = grid_regular(penalty(range = c(-3, 2)), levels = 50),
+                        metrics = metric_set(rmse, mae))
+lasso_tune <- tune_grid(lasso_wf, resamples = country_folds,
+                        grid = grid_regular(penalty(range = c(-3, 1)), levels = 50),
+                        metrics = metric_set(rmse, mae))
+enet_tune  <- tune_grid(enet_wf, resamples = country_folds,
+                        grid = crossing(penalty = 10^seq(-3, 1, length.out = 40),
+                                        mixture = c(0.1, 0.25, 0.5, 0.75, 1)),
+                        metrics = metric_set(rmse, mae))
+
+ridge_1se  <- select_by_one_std_err(ridge_tune, desc(penalty), metric = "rmse")
+lasso_best <- select_best(lasso_tune, metric = "rmse")
+lasso_1se  <- select_by_one_std_err(lasso_tune, desc(penalty), metric = "rmse")
+enet_best  <- select_best(enet_tune, metric = "rmse")
+
+final_ridge_fit     <- ridge_wf |> finalize_workflow(ridge_1se)  |> fit(data = country_train)
+final_lasso_fit     <- lasso_wf |> finalize_workflow(lasso_best) |> fit(data = country_train)
+final_lasso_1se_fit <- lasso_wf |> finalize_workflow(lasso_1se)  |> fit(data = country_train)
+final_enet_fit      <- enet_wf  |> finalize_workflow(enet_best)  |> fit(data = country_train)
+
+# PCR
+pcr_rec <- gini_rec |> step_pca(all_numeric_predictors(), num_comp = tune())
+pcr_wf  <- workflow() |> add_recipe(pcr_rec) |> add_model(linear_reg())
+pcr_tune <- tune_grid(pcr_wf, resamples = country_folds,
+                      grid = tibble(num_comp = 1:n_pred), metrics = metric_set(rmse, mae))
+pcr_best <- select_best(pcr_tune, metric = "rmse")
+final_pcr_fit <- pcr_wf |> finalize_workflow(pcr_best) |> fit(data = country_train)
+
+# PLS, cross-validated by hand as in the lecture
+pls_max_comp <- n_pred - 1
+pls_fold_rmse <- function(split) {
+  rec_prep    <- prep(gini_rec, training = analysis(split))
+  fold_train  <- bake(rec_prep, new_data = NULL)
+  fold_assess <- bake(rec_prep, new_data = assessment(split))
+  fold_fit <- pls::plsr(gini_index ~ ., data = fold_train, ncomp = pls_max_comp)
+  preds <- predict(fold_fit, newdata = fold_assess, ncomp = 1:pls_max_comp)
+  tibble(num_comp = 1:pls_max_comp,
+         rmse = map_dbl(1:pls_max_comp,
+                        \(m) sqrt(mean((fold_assess$gini_index - preds[, 1, m])^2))))
+}
+pls_cv <- country_folds |>
+  mutate(res = map(splits, pls_fold_rmse)) |>
+  select(id, res) |>
+  unnest(res) |>
+  group_by(num_comp) |>
+  summarise(mean = mean(rmse), std_err = sd(rmse) / sqrt(n()))
+pls_best <- pls_cv |> slice_min(mean, n = 1)
+pls_1se  <- pls_cv |> filter(mean <= pls_best$mean + pls_best$std_err) |> slice_min(num_comp, n = 1)
+
+gini_prep   <- prep(gini_rec, training = country_train)
+train_baked <- bake(gini_prep, new_data = NULL)
+test_baked  <- bake(gini_prep, new_data = country_test)
+final_pls_fit <- pls::plsr(gini_index ~ ., data = train_baked, ncomp = pls_1se$num_comp)
+
+# Machine learning models, all tuned with the same country-based folds
+tune_and_fit <- function(spec, grid, metric = "rmse", rec = gini_rec) {
+  wf <- workflow() |> add_recipe(rec) |> add_model(spec)
+  set.seed(320)
+  tuned <- tune_grid(wf, resamples = country_folds, grid = grid,
+                     metrics = metric_set(rmse, mae))
+  best <- select_best(tuned, metric = metric)
+  set.seed(320)
+  list(fit = wf |> finalize_workflow(best) |> fit(data = country_train), best = best)
+}
+
+knn_res <- tune_and_fit(
+  nearest_neighbor(neighbors = tune(), weight_func = "rectangular") |>
+    set_engine("kknn") |> set_mode("regression"),
+  grid = tibble(neighbors = c(5, 11, 21, 31, 41, 51, 71, 91, 121)))
+
+rf_res <- tune_and_fit(
+  rand_forest(mtry = tune(), min_n = tune(), trees = 500) |>
+    set_engine("ranger") |> set_mode("regression"),
+  grid = crossing(mtry = c(2, 3, 4, 6), min_n = c(5, 20, 50)))
+
+boost_res <- tune_and_fit(
+  boost_tree(trees = tune(), tree_depth = tune(), learn_rate = tune()) |>
+    set_engine("xgboost") |> set_mode("regression"),
+  grid = crossing(trees = c(100, 300, 500), tree_depth = c(1, 2, 3, 4), learn_rate = c(0.01, 0.05, 0.1)))
+
+svm_res <- tune_and_fit(
+  svm_rbf(cost = tune(), rbf_sigma = tune()) |>
+    set_engine("kernlab") |> set_mode("regression"),
+  grid = crossing(cost = c(0.25, 1, 4, 16), rbf_sigma = c(0.01, 10^-1.5, 0.05, 0.1, 0.5)))
+
+nn_res <- tune_and_fit(
+  mlp(hidden_units = tune(), penalty = tune(), epochs = 500) |>
+    set_engine("nnet", MaxNWts = 5000) |> set_mode("regression"),
+  grid = crossing(hidden_units = c(2, 3, 5, 10), penalty = c(0.001, 0.01, 0.1, 1)))
+
+# Reconstructed additional models; original tuning grids were not preserved.
+linear_svm_res <- tune_and_fit(
+  svm_linear(cost = tune()) |>
+    set_engine("kernlab") |> set_mode("regression"),
+  grid = tibble(cost = 2^seq(-6, 4, by = 2)))
+
+tree_res <- tune_and_fit(
+  decision_tree(tree_depth = tune(), cost_complexity = tune(), min_n = tune()) |>
+    set_engine("rpart") |> set_mode("regression"),
+  grid = crossing(tree_depth = c(1, 2, 3, 4, 6),
+                  cost_complexity = c(0.001, 0.01, 0.1),
+                  min_n = c(5, 20, 50)))
+
+bag_res <- tune_and_fit(
+  rand_forest(mtry = n_pred, min_n = tune(), trees = 500) |>
+    set_engine("ranger", replace = TRUE) |> set_mode("regression"),
+  grid = tibble(min_n = c(5, 20, 50)))
+
+count_kept <- function(fitted_wf) {
+  tidy(fitted_wf) |>
+    filter(term != "(Intercept)", estimate != 0) |>
+    nrow()
+}
+```
+
+```{r q1-table}
+score_test <- function(fitted_wf, model_name) {
+  predict(fitted_wf, new_data = country_test) |>
+    bind_cols(country_test |> select(gini_index, continent)) |>
+    mutate(model = model_name)
+}
+
+all_preds <- bind_rows(
+  tibble(.pred = mean(country_train$gini_index),
+         gini_index = country_test$gini_index, continent = country_test$continent,
+         model = "Naive: training mean"),
+  score_test(ols_fit,             "OLS"),
+  score_test(final_ridge_fit,     "Ridge (one-SE)"),
+  score_test(final_lasso_fit,     "Lasso (minimum CV)"),
+  score_test(final_lasso_1se_fit, "Lasso (one-SE)"),
+  score_test(final_enet_fit,      "Elastic Net"),
+  score_test(final_pcr_fit,       "PCR"),
+  tibble(.pred = as.numeric(predict(final_pls_fit, newdata = test_baked,
+                                    ncomp = pls_1se$num_comp)),
+         gini_index = country_test$gini_index, continent = country_test$continent,
+         model = "PLS (one-SE)"),
+  score_test(knn_res$fit,         "k-NN"),
+  score_test(rf_res$fit,          "Random forest"),
+  score_test(boost_res$fit,       "Boosted trees"),
+  score_test(svm_res$fit,         "RBF SVM"),
+  score_test(nn_res$fit,          "Neural network"),
+  score_test(linear_svm_res$fit,  "Linear SVM"),
+  score_test(tree_res$fit,        "Single tree"),
+  score_test(bag_res$fit,         "Bagged trees")
+)
+
+model_inputs <- tibble(
+  model = c("Naive: training mean", "OLS", "Ridge (one-SE)", "Lasso (minimum CV)",
+            "Lasso (one-SE)", "Elastic Net", "PCR", "PLS (one-SE)", "k-NN",
+            "Random forest", "Boosted trees", "RBF SVM", "Neural network",
+            "Linear SVM", "Single tree", "Bagged trees"),
+  inputs = c("none",
+             paste(n_pred, "predictors"),
+             paste(n_pred, "predictors (shrunk)"),
+             paste(count_kept(final_lasso_fit), "predictors"),
+             paste(count_kept(final_lasso_1se_fit), "predictors"),
+             paste(count_kept(final_enet_fit), "predictors"),
+             paste(pcr_best$num_comp, "components"),
+             paste(pls_1se$num_comp, "components"),
+             paste("k =", knn_res$best$neighbors, ", rectangular"),
+             paste("500 trees, mtry =", rf_res$best$mtry),
+             paste0(boost_res$best$trees, " trees, depth ", boost_res$best$tree_depth),
+             paste0("cost = ", svm_res$best$cost, ", sigma = ", svm_res$best$rbf_sigma),
+             paste(nn_res$best$hidden_units, "hidden units"),
+             paste("cost =", signif(linear_svm_res$best$cost, 2)),
+             paste("depth", tree_res$best$tree_depth),
+             "500 trees, all predictors")
+)
+
+comparison <- all_preds |>
+  group_by(model) |>
+  reg_metrics(truth = gini_index, estimate = .pred) |>
+  select(model, .metric, .estimate) |>
+  pivot_wider(names_from = .metric, values_from = .estimate) |>
+  left_join(model_inputs, by = "model") |>
+  relocate(inputs, .after = model) |>
+  arrange(rmse)
+
+comparison |>
+  mutate(rmse = bold_best(rmse, min(rmse)),
+         mae  = bold_best(mae,  min(mae)),
+         rsq  = if_else(is.na(rsq), "undefined", bold_best(rsq, max(rsq, na.rm = TRUE)))) |>
+  rename(Model = model, `Inputs / tuning` = inputs, RMSE = rmse, MAE = mae, `R-squared` = rsq) |>
+  kable(align = "llrrr", escape = FALSE, format = "html", table.attr = 'class="table table-condensed nowrap"',
+        caption = "Table 2. Every regression model on the sealed test set (243 country-years from 30 held-out countries), sorted by RMSE. Green marks the best value in each column.")
+
+best_row  <- comparison |> slice_min(rmse, n = 1)
+worst_row <- comparison |> filter(model != "Naive: training mean") |> slice_max(rmse, n = 1)
+ols_row   <- comparison |> filter(model == "OLS")
+naive_row <- comparison |> filter(model == "Naive: training mean")
+l1se_row  <- comparison |> filter(model == "Lasso (one-SE)")
+enet_row  <- comparison |> filter(model == "Elastic Net")
+nn_row    <- comparison |> filter(model == "Neural network")
+```
+
+To test how well different models predict the Gini index, we used the predictors above in 15 models and compared them with a naive benchmark that always guesses the average Gini of the training countries. The linear models are OLS, ridge, the lasso at two settings, elastic net, PCR, and PLS. The flexible models are a single decision tree, bagged trees, a random forest, boosted trees, linear and radial-kernel SVMs, a neural network, and k-nearest neighbors (k-NN). The shrinkage models (ridge, the lasso, and elastic net) pull the weakest predictors toward zero, which creates a simpler model without a large loss in performance. PCR and PLS reduce the number of dimensions by combining correlated predictors into a smaller set of new variables called components. A decision tree splits the data into groups using yes-or-no questions, chosen so that each group is as similar as possible, and predicts the average Gini index of each group; bagged trees, the random forest, and boosted trees combine hundreds of these trees. The k-NN model finds the k most similar training observations and predicts the average of their Gini values. An SVM fits a band around the data that ignores small errors, and the radial kernel lets that band curve. The neural network passes the predictors through connected layers of “neurons” and tunes their weights to uncover patterns in the data. We tuned every model with 10-fold cross-validation, with folds split by country, trained on 945 rows, and tested once on the 243 held-out rows.
+
+Every model beat the naive guess (RMSE 8.58); even the weakest model, the neural network, lowered the error to 7.25. The random forest performed best, with an RMSE of 5.93 and an R² of 0.68. Elastic net (5.97), the minimum-CV lasso (5.99), and k-NN (6.01) were close behind. However, elastic net, the best linear model, was only 0.04 Gini points behind the random forest. Our key finding from this table is that greater model complexity does not necessarily lead to better predictions. Boosted trees (6.31), both SVMs, bagged trees (6.51), the single tree (6.91), and the neural network (7.25) all performed worse than plain OLS (6.16). One possible explanation is that the 102 training countries provide limited independent information beyond the patterns associated with continent. PCR retained all eight components and therefore matched OLS exactly, while the one-SE lasso retained only three predictors and still achieved an RMSE of 6.66. These results demonstrate that simpler models remain competitive with more complex approaches.
+
+```{r q1-coef, fig.height = 5.5}
+term_labels <- tribble(
+  ~term,                ~label,
+  "log_income",         "Log income",
+  "tax_percent_gdp",    "Tax revenue",
+  "invest_percent_gdp", "Investment",
+  "demox_eiu",          "Democracy",
+  "continent_Africa",   "Africa (vs. Europe)",
+  "continent_Americas", "Americas (vs. Europe)",
+  "continent_Asia",     "Asia (vs. Europe)",
+  "continent_other",    "Oceania (vs. Europe)"
+)
+
+model_cols <- c("OLS" = "gray50", "Ridge (one-SE)" = "darkorange3",
+                "Lasso (one-SE)" = main_col, "Elastic Net" = "#59A14F")
+
+bind_rows(
+  tidy(ols_fit)             |> mutate(model = "OLS"),
+  tidy(final_ridge_fit)     |> mutate(model = "Ridge (one-SE)"),
+  tidy(final_enet_fit)      |> mutate(model = "Elastic Net"),
+  tidy(final_lasso_1se_fit) |> mutate(model = "Lasso (one-SE)")
+) |>
+  filter(term != "(Intercept)") |>
+  left_join(term_labels, by = "term") |>
+  mutate(model = factor(model, levels = names(model_cols))) |>
+  ggplot(aes(x = reorder(label, abs(estimate)), y = estimate, fill = model)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  geom_hline(yintercept = 0, color = "grey40") +
+  coord_flip() +
+  scale_fill_manual(values = model_cols) +
+  labs(title = "Figure 3. Same predictors, four estimators",
+       subtitle = "Every method agrees: region matters far more than economics",
+       x = NULL, y = "Coefficient (Gini points per 1 SD; continents vs. Europe)", fill = NULL) +
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"), legend.position = "top")
+
+ols_coef <- tidy(ols_fit)
+```
+
+Figure 3 compares the same predictors’ coefficients across four linear models: OLS, one-SE ridge, one-SE lasso, and the elastic net. The Americas and Africa indicators dominate, with OLS having the largest coefficients for these predictors at 6.4 and 5.3, respectively. On the other hand, the economic and political variables (tax revenue, log income, investment, and democracy) all have coefficients smaller than 1 Gini point in every model. Although income appeared strongly related to the Gini index in our exploratory data analysis, that relationship was largely driven by **continent**: richer countries are mostly European, and European countries are more equal. Once **continent** is in the model, it is the strongest predictor of the Gini index, beating out all economic predictors.
+
+
+```{r q1-pred, fig.height = 5.5}
+all_preds |>
+  filter(model %in% c("OLS", "Lasso (one-SE)", best_row$model)) |>
+  mutate(model = factor(model, levels = c("OLS", "Lasso (one-SE)", best_row$model))) |>
+  ggplot(aes(x = gini_index, y = .pred, color = continent)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey40") +
+  geom_point(alpha = 0.7) +
+  facet_wrap(~ model) +
+  scale_color_manual(values = continent_cols) +
+  coord_equal(xlim = c(24, 65), ylim = c(24, 65)) +
+  labs(title = "Figure 4. Predicted vs. actual Gini index for the 30 held-out countries",
+       subtitle = "Points on the dashed line are perfect predictions",
+       x = "Actual Gini index", y = "Predicted Gini index", color = NULL) +
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"), legend.position = "top")
+
+cont_err <- all_preds |>
+  filter(model == best_row$model) |>
+  group_by(continent) |>
+  rmse(truth = gini_index, estimate = .pred) |>
+  arrange(desc(.estimate))
+```
+
+Figure 4 shows predicted Gini index versus actual Gini index for OLS, the one-SE lasso, and the random forest, colored by **continent**. These models represent three different approaches: OLS as a standard linear model, the one-SE lasso as a simpler regularized model, and the random forest as the model with the lowest test RMSE. Predictions tend to cluster by **continent**, reflecting the geographic patterns identified in our exploratory analysis. Although the random forest allows for more flexible relationships between predictors, countries that differ substantially from their regional patterns remain difficult to predict. This highlights the limitations of relying on geographic information without additional country-specific socioeconomic indicators.
+
+Overall, our findings for Question 1 suggest that **continent** is the dominant predictor of the Gini index among the variables examined. More complex models, including the neural network and SVMs, did not outperform simpler approaches such as OLS. Even the best-performing model, the random forest, improved upon elastic net by only 0.04 Gini points in RMSE. Meanwhile, the one-SE lasso retained only three predictors and performed within 0.50 Gini points of OLS. These findings suggest that incorporating more informative predictors may be more valuable than increasing model complexity.
+
+## Question 2: Can we flag high-inequality countries?
+
+```{r q2-models}
+cls_metrics <- metric_set(accuracy, sensitivity, specificity, precision, roc_auc)
+logit <- logistic_reg() |> set_engine("glm")
+
+# Logistic regressions. Continent is in the baseline; the * adds the
+# tax x income tier interaction on top of it
+base_wf <- workflow() |>
+  add_formula(high_inequality ~ tax_percent_gdp + income_tier + continent) |>
+  add_model(logit)
+
+int_wf <- workflow() |>
+  add_formula(high_inequality ~ tax_percent_gdp * income_tier + continent) |>
+  add_model(logit)
+
+full_wf <- workflow() |>
+  add_formula(high_inequality ~ tax_percent_gdp * income_tier + invest_percent_gdp +
+                demox_eiu + continent) |>
+  add_model(logit)
+
+# Discriminant analysis
+da_rec <- recipe(high_inequality ~ tax_percent_gdp + log_income + invest_percent_gdp +
+                   demox_eiu + continent, data = country_train) |>
+  step_other(continent, threshold = 0.05) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_zv(all_predictors()) |>
+  step_normalize(all_numeric_predictors())
+
+lda_wf <- workflow() |>
+  add_recipe(da_rec) |>
+  add_model(discrim_linear() |> set_engine("MASS"))
+
+qda_rec <- recipe(high_inequality ~ tax_percent_gdp + log_income + invest_percent_gdp +
+                    demox_eiu, data = country_train) |>
+  step_normalize(all_numeric_predictors())
+
+qda_wf <- workflow() |>
+  add_recipe(qda_rec) |>
+  add_model(discrim_quad() |> set_engine("MASS"))
+
+base_fit <- fit(base_wf, data = country_train)
+int_fit  <- fit(int_wf,  data = country_train)
+full_fit <- fit(full_wf, data = country_train)
+lda_fit  <- fit(lda_wf,  data = country_train)
+qda_fit  <- fit(qda_wf,  data = country_train)
+
+# Machine learning classifiers, tuned on cross-validated AUC with the same folds
+tune_cls <- function(spec, grid, model_name) {
+  wf <- workflow() |> add_recipe(da_rec) |> add_model(spec)
+  set.seed(320)
+  tuned <- tune_grid(wf, resamples = country_folds, grid = grid,
+                     metrics = metric_set(roc_auc),
+                     control = control_grid(event_level = "second"))
+  best <- select_best(tuned, metric = "roc_auc")
+  set.seed(320)
+  list(fit  = wf |> finalize_workflow(best) |> fit(data = country_train),
+       best = best,
+       cv   = show_best(tuned, metric = "roc_auc", n = 1) |>
+                transmute(model = model_name, cv_auc = mean))
+}
+
+knn_cls <- tune_cls(
+  nearest_neighbor(neighbors = tune(), weight_func = "rectangular") |>
+    set_engine("kknn") |> set_mode("classification"),
+  tibble(neighbors = c(5, 11, 21, 31, 41, 51, 71, 91, 121)), "k-NN")
+
+rf_cls <- tune_cls(
+  rand_forest(mtry = tune(), min_n = tune(), trees = 500) |>
+    set_engine("ranger") |> set_mode("classification"),
+  crossing(mtry = c(2, 3, 4, 6), min_n = c(5, 20, 50)), "Random forest")
+
+boost_cls <- tune_cls(
+  boost_tree(trees = tune(), tree_depth = tune(), learn_rate = tune()) |>
+    set_engine("xgboost") |> set_mode("classification"),
+  crossing(trees = c(100, 300, 500), tree_depth = c(1, 2, 3, 4), learn_rate = c(0.01, 0.05, 0.1)), "Boosted trees")
+
+svm_cls <- tune_cls(
+  svm_rbf(cost = tune(), rbf_sigma = tune()) |>
+    set_engine("kernlab") |> set_mode("classification"),
+  crossing(cost = c(0.25, 1, 4, 16), rbf_sigma = c(0.01, 10^-1.5, 0.05, 0.1, 0.5)), "RBF SVM")
+
+nn_cls <- tune_cls(
+  mlp(hidden_units = tune(), penalty = tune(), epochs = 500) |>
+    set_engine("nnet", MaxNWts = 5000) |> set_mode("classification"),
+  crossing(hidden_units = c(2, 3, 5, 10), penalty = c(0.001, 0.01, 0.1, 1)), "Neural network")
+
+# Reconstructed additional classifiers using the same grouped folds.
+linear_svm_cls <- tune_cls(
+  svm_linear(cost = tune()) |>
+    set_engine("kernlab") |> set_mode("classification"),
+  tibble(cost = 2^seq(-6, 4, by = 2)), "Linear SVM")
+
+tree_cls <- tune_cls(
+  decision_tree(tree_depth = tune(), cost_complexity = tune(), min_n = tune()) |>
+    set_engine("rpart") |> set_mode("classification"),
+  crossing(tree_depth = c(1, 2, 3, 4, 6),
+           cost_complexity = c(0.001, 0.01, 0.1),
+           min_n = c(5, 20, 50)), "Single tree")
+
+n_cls_pred <- ncol(bake(prep(da_rec), new_data = NULL)) - 1
+bag_cls <- tune_cls(
+  rand_forest(mtry = n_cls_pred, min_n = tune(), trees = 500) |>
+    set_engine("ranger", replace = TRUE) |> set_mode("classification"),
+  tibble(min_n = c(5, 20, 50)), "Bagged trees")
+
+# Cross-validated AUC on the training countries, as a check on the small test set
+cv_auc <- function(wf, model_name) {
+  fit_resamples(wf, resamples = country_folds, metrics = metric_set(roc_auc),
+                control = control_resamples(event_level = "second")) |>
+    collect_metrics() |>
+    transmute(model = model_name, cv_auc = mean)
+}
+
+cv_table <- bind_rows(
+  cv_auc(base_wf, "Logistic: tax + income tier + continent"),
+  cv_auc(int_wf,  "Logistic: tax x income tier + continent"),
+  cv_auc(full_wf, "Logistic: all predictors + interaction"),
+  cv_auc(lda_wf,  "LDA"),
+  cv_auc(qda_wf,  "QDA (numeric predictors)"),
+  knn_cls$cv, rf_cls$cv, boost_cls$cv, svm_cls$cv, nn_cls$cv,
+  linear_svm_cls$cv, tree_cls$cv, bag_cls$cv
+)
+```
+
+```{r q2-table}
+score_cls <- function(fitted_wf, model_name) {
+  predict(fitted_wf, new_data = country_test, type = "prob") |>
+    mutate(.pred_class = factor(if_else(.pred_Yes >= 0.5, "Yes", "No"),
+                                levels = c("No", "Yes"))) |>
+    bind_cols(country_test |> select(high_inequality)) |>
+    cls_metrics(truth = high_inequality, estimate = .pred_class, .pred_Yes,
+                event_level = "second") |>
+    mutate(model = model_name)
+}
+
+naive_preds <- country_test |>
+  mutate(.pred_class = factor("No", levels = c("No", "Yes")))
+
+cls_table <- bind_rows(
+  tibble(model = "Naive: predict No for everyone",
+         .metric = c("accuracy", "sensitivity", "specificity", "precision", "roc_auc"),
+         .estimate = c(accuracy(naive_preds, high_inequality, .pred_class)$.estimate,
+                       0, 1, NA, 0.5)),
+  score_cls(base_fit, "Logistic: tax + income tier + continent"),
+  score_cls(int_fit,  "Logistic: tax x income tier + continent"),
+  score_cls(full_fit, "Logistic: all predictors + interaction"),
+  score_cls(lda_fit,  "LDA"),
+  score_cls(qda_fit,  "QDA (numeric predictors)"),
+  score_cls(knn_cls$fit,   "k-NN"),
+  score_cls(rf_cls$fit,    "Random forest"),
+  score_cls(boost_cls$fit, "Boosted trees"),
+  score_cls(svm_cls$fit,   "RBF SVM"),
+  score_cls(nn_cls$fit,    "Neural network"),
+  score_cls(linear_svm_cls$fit, "Linear SVM"),
+  score_cls(tree_cls$fit, "Single tree"),
+  score_cls(bag_cls$fit, "Bagged trees")
+) |>
+  select(model, .metric, .estimate) |>
+  pivot_wider(names_from = .metric, values_from = .estimate) |>
+  left_join(cv_table, by = "model")
+
+models_only <- cls_table |> filter(!str_detect(model, "Naive"))
+
+cls_table |>
+  arrange(desc(roc_auc)) |>
+  mutate(accuracy    = bold_best(accuracy,    max(models_only$accuracy)),
+         sensitivity = bold_best(sensitivity, max(models_only$sensitivity)),
+         specificity = number(specificity, accuracy = 0.01),
+         roc_auc     = bold_best(roc_auc, max(models_only$roc_auc)),
+         cv_auc      = if_else(is.na(cv_auc), "n/a", bold_best(cv_auc, max(models_only$cv_auc, na.rm = TRUE)))) |>
+  select(-precision) |>
+  rename(Model = model, Accuracy = accuracy, Sensitivity = sensitivity,
+         Specificity = specificity, `Test AUC` = roc_auc, `CV AUC` = cv_auc) |>
+  kable(align = "lrrrrr", escape = FALSE, format = "html", table.attr = 'class="table table-condensed nowrap"',
+        caption = paste0("Table 3. Every classifier on the sealed test set (243 country-years, ", sum(country_test$high_inequality == "Yes"), " highly unequal), 0.5 cutoff, sorted by test AUC. Green marks the best model value in each column; specificity is not highlighted because the naive rule wins it trivially."))
+
+test_yes <- mean(country_test$high_inequality == "Yes")
+
+# Look up one number from the table, for the text
+get_metric <- function(model_name, metric) {
+  cls_table |> filter(model == model_name) |> pull(metric)
+}
+```
+
+To answer our second question, we treated income inequality as a classification problem rather than predicting an exact Gini index. We created a binary outcome, **high_inequality**, that labels country-years with a Gini index of 40 or greater as “Yes” and those below 40 as “No.” About 36% of training country-years and 44% of test country-years are highly unequal, so a naive rule that labels every country “No” is already 56% accurate, and every model has to beat that. Given the importance of **continent** in Question 1, we kept **continent** in our baseline logistic regression alongside **tax_percent_gdp** and **income_tier**. We then added an interaction between tax revenue and income tier to see whether the relationship between taxes and inequality changes with national income after accounting for **continent**. A third logistic model also added **invest_percent_gdp** and **demox_eiu**. We also fit linear discriminant analysis (LDA), quadratic discriminant analysis (QDA), and the same eight flexible models from Question 1: a single decision tree, bagged trees, a random forest, boosted trees, linear and radial support vector machines (SVMs), a neural network, and k-nearest neighbors (k-NN). QDA used only the numeric predictors, because the **continent** indicators left too little variation within each class for it to estimate a separate covariance matrix. The flexible models were tuned with country-grouped cross-validation, using AUC as the tuning metric.
+
+Table 3 compares these classifiers on the 243 held-out country-years using a 0.5 cutoff. Accuracy is the share of correct predictions, sensitivity measures how well a model catches high-inequality country-years, and specificity measures how well it identifies those below the alert line. The area under the ROC curve (AUC) measures how well a model separates the two groups across different classification thresholds. We also report cross-validated AUC because our test set contains only 30 countries. QDA, the only fitted model without **continent**, achieved the lowest accuracy of 63%. LDA and the linear SVM tied for the highest accuracy (86%) and sensitivity (75%), while k-NN achieved both the highest test AUC (0.95) and cross-validated AUC (0.89). These results reinforce our findings from Question 1: geographic information is valuable, and greater model complexity does not necessarily improve predictive performance.
+
+```{r q2-uncertainty}
+# Tax slope in each income tier, written so each tier gets its own slope and
+# standard error. Fit with and without continent to see what region changes.
+tier_slope_fit <- function(model_formula) {
+  workflow() |>
+    add_formula(model_formula) |>
+    add_model(logit) |>
+    fit(data = country_train) |>
+    tidy() |>
+    filter(str_detect(term, "tax_percent_gdp")) |>
+    mutate(income_tier = case_when(str_detect(term, "Low")    ~ "Low income",
+                                   str_detect(term, "Middle") ~ "Middle income",
+                                   str_detect(term, "High")   ~ "High income"),
+           low  = estimate - 1.96 * std.error,
+           high = estimate + 1.96 * std.error)
+}
+
+tier_slopes <- bind_rows(
+  tier_slope_fit(high_inequality ~ income_tier + income_tier:tax_percent_gdp) |>
+    mutate(model = "Without continent"),
+  tier_slope_fit(high_inequality ~ income_tier + continent + income_tier:tax_percent_gdp) |>
+    mutate(model = "With continent (baseline)")
+) |>
+  mutate(income_tier = factor(income_tier, levels = c("High income", "Middle income", "Low income")),
+         model = factor(model, levels = c("Without continent", "With continent (baseline)")))
+
+# Interaction terms (difference from the low-income tax slope), with continent in the baseline
+int_terms <- tidy(int_fit) |>
+  filter(str_detect(term, ":")) |>
+  mutate(low  = estimate - 1.96 * std.error,
+         high = estimate + 1.96 * std.error)
+
+int_terms |>
+  transmute(Term = if_else(str_detect(term, "High"), "Tax x high income", "Tax x middle income"),
+            Estimate = estimate, `Std. Error` = std.error,
+            `95% CI` = paste0("(", number(low, accuracy = 0.001), ", ", number(high, accuracy = 0.001), ")"),
+            `p-value` = p.value) |>
+  kable(digits = 3,
+        caption = "Table 4. Tax x income tier interaction terms in the logistic model with continent in the baseline (log-odds per percentage point of GDP, compared with the low-income tax slope)")
+
+high_term <- int_terms |> filter(str_detect(term, "High"))
+odds_pct  <- function(slope) percent(exp(slope) - 1, accuracy = 0.1)
+get_slope <- function(tier, which_model) {
+  tier_slopes |> filter(income_tier == tier, model == which_model)
+}
+```
+
+```{r q2-curves, fig.height = 4.8}
+tier_slopes |>
+  mutate(y = as.numeric(income_tier) + if_else(model == "Without continent", 0.15, -0.15)) |>
+  ggplot(aes(y = y, color = model)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_segment(aes(x = exp(low) - 1, xend = exp(high) - 1, yend = y), linewidth = 1.2) +
+  geom_point(aes(x = exp(estimate) - 1), size = 3) +
+  scale_x_continuous(labels = label_percent()) +
+  scale_y_continuous(breaks = 1:3, labels = levels(tier_slopes$income_tier)) +
+  scale_color_manual(values = c("Without continent" = "gray60",
+                                "With continent (baseline)" = accent_col)) +
+  labs(title = "Figure 5. With continent included, taxes no longer reverse",
+       subtitle = "Change in the odds of high inequality per extra point of tax revenue, with 95% confidence intervals",
+       x = "Change in odds per percentage point of GDP collected in taxes", y = NULL, color = NULL) +
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"), legend.position = "top")
+```
+
+Table 4 and Figure 5 test whether the relationship between taxes and high inequality differs across income tiers once **continent** is accounted for. In Figure 5, the grey intervals show the tax effect without **continent**, and the red intervals show it with **continent**. Without **continent**, the results match our exploratory analysis: each additional percentage point of GDP collected in taxes goes with a 7.8% increase in the odds of high inequality in low-income country-years but a 1.1% decrease in high-income ones. That reversal does not hold once **continent** is in the model. The tax-by-high-income interaction has an estimated coefficient of 0.078 on the log-odds scale, a standard error of 0.049, and a 95% confidence interval from -0.017 to 0.174 (p = 0.107). Because the interval includes zero, we do not have enough evidence that taxes relate to inequality differently in low- and high-income countries after accounting for **continent**. The tax-by-middle-income interaction is also not statistically significant (p = 0.374). Within continents, an extra percentage point of tax revenue goes with an 8.2% increase in the odds of high inequality in low-income country-years (95% CI: 2.3% to 14.4%) and a 17.0% increase in high-income ones (95% CI: 8.3% to 26.5%). The original reversal likely appeared because many wealthy, high-tax countries are in Europe, which also has the lowest inequality in our data. These are associations, not causal effects. A high tax share may simply be more common in economies that rely on trade, resource, or consumption taxes, which do little to redistribute income.
+
+
+```{r q2-roc, fig.height = 5.5}
+roc_cols <- c("Logistic: tax x income tier + continent" = "gray60",
+              "Logistic: all predictors + interaction" = "#59A14F",
+              "LDA" = main_col,
+              "k-NN" = "darkorange3",
+              "Random forest" = accent_col,
+              "Neural network" = "#B07AA1")
+
+test_probs <- function(fitted_wf, model_name) {
+  predict(fitted_wf, new_data = country_test, type = "prob") |>
+    bind_cols(country_test |> select(high_inequality)) |>
+    mutate(model = model_name)
+}
+
+bind_rows(
+  test_probs(int_fit,     "Logistic: tax x income tier + continent"),
+  test_probs(full_fit,    "Logistic: all predictors + interaction"),
+  test_probs(lda_fit,     "LDA"),
+  test_probs(knn_cls$fit, "k-NN"),
+  test_probs(rf_cls$fit,  "Random forest"),
+  test_probs(nn_cls$fit,  "Neural network")
+) |>
+  mutate(model = factor(model, levels = names(roc_cols))) |>
+  group_by(model) |>
+  roc_curve(truth = high_inequality, .pred_Yes, event_level = "second") |>
+  ggplot(aes(x = 1 - specificity, y = sensitivity, color = model)) +
+  geom_abline(linetype = "dashed", color = "grey50") +
+  geom_path(linewidth = 1) +
+  coord_equal() +
+  scale_color_manual(values = roc_cols) +
+  labs(title = "Figure 6. Test-set ROC curves for selected classifiers",
+       subtitle = "The dashed diagonal is a coin flip",
+       x = "False positive rate (1 - specificity)", y = "True positive rate (sensitivity)",
+       color = NULL) +
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"), legend.position = "right")
+```
+
+Figure 6 shows the ROC curves for six selected classifiers, with the remaining models reported in Table 3. The curves illustrate the trade-off between correctly identifying high-inequality country-years and incorrectly flagging those below the alert line. Adding the tax-by-income interaction to the baseline logistic model barely changed its predictive performance: test AUC remained at 0.86, while cross-validated AUC declined slightly from 0.88 to 0.87. This limited improvement is consistent with the uncertainty reported in Table 4. Random forest and the radial-kernel SVM achieved strong test AUC values of 0.92 and 0.91, respectively, but identified only 42% and 38% of high-inequality observations at the 0.5 cutoff. A lower classification threshold could improve their sensitivity at the expense of specificity. LDA and the linear SVM achieved a stronger balance between sensitivity and specificity at the selected threshold, demonstrating that relatively simple classification methods remain effective.
+
+Our answer to Question 2 is therefore that high-inequality country-years can be identified with approximately 86% accuracy on held-out observations when geographic information is included. The tax-by-income interaction provides little additional predictive value beyond the baseline model, and the apparent reversal observed in our exploratory analysis is no longer statistically supported after accounting for **continent**. These findings reinforce the importance of geographic information identified in Question 1.
+
+# CONCLUSION
+
+We asked two questions: which characteristics predict a country’s Gini index, and whether we can flag countries above the high-inequality alert line. Across fifteen regression models and thirteen classifiers, all tested on 30 countries the models had never seen, the results pointed in the same direction. In our data, the variable **continent** appears to be the strongest predictor of income inequality. Countries in the Americas and Africa tended to be more unequal than European countries with similar incomes, taxes, investment, and democracy scores. The best regression model achieved an RMSE of 5.93 Gini points, while the best classification models correctly classified approximately 86% of held-out country-years as above or below the alert line. The economic and political variables added relatively little once **continent** was known. The tax pattern from our exploratory analysis, in which taxes seemed to work in opposite directions in rich and poor countries, also did not hold up once **continent** was in the baseline model: its 95% confidence interval included zero.
+
+These results were not what we expected. We started this project assuming that higher taxes and more investment would go with lower inequality everywhere, and that richer countries would simply be more equal. Instead, the effect of income mostly disappeared once **continent** was included, and within continents, higher tax revenue tended to go with higher, not lower, odds of high inequality. If these patterns hold, they could matter in the real world in two ways. First, for businesses, a country’s average income may be a weak guide to its consumer market. A retailer comparing two middle-income countries, one in Latin America and one in Eastern Europe, might expect different spending patterns, because the Latin American country is more likely to have a larger gap between its richest and poorest households. A simple model built on **continent** and a handful of published statistics could give a rough first estimate of inequality for countries where survey data is old or missing. It could also help screen for markets above the alert line, where demand may be more polarized and political risk may be higher. Second, for policymakers and aid organizations, the results suggest caution in assuming that raising tax revenue will reduce inequality on its own. How taxes are collected and spent may matter more than how much is collected, so reforms aimed at inequality might do better to focus on progressive income taxes and targeted transfers than on total revenue. Our results also suggest why controlling for **continent** matters: without it, we would have reported a tax reversal that appears to have been largely a European effect.
+
+The strong effect of **continent** also raises a question we cannot answer with this data: why does **continent** seem to matter so much? A continent is not a cause in itself. It is likely standing in for things we did not observe, such as history (for example, the concentration of land ownership in much of Latin America), the share of the economy built on natural resources, education levels, and the size of the informal sector. Part of the gap may also come from measurement. The World Bank calculates the Gini index from household income surveys in many Latin American and European countries but from consumption surveys in much of Africa and Asia, and consumption-based measures tend to show less inequality. Future work could test this by adding the survey type as a variable and by pulling in outside data, such as education, unemployment, natural resource rents, and social spending from the World Bank’s World Development Indicators. If those variables help explain the gap between continents, the model could become more useful, because it would point to factors that countries can actually change. There are also several possible ways to improve the modeling. Because each country appears in up to eleven years with an almost constant Gini index, our models effectively learn from 132 countries rather than 1,188 independent observations. A mixed-effects (multilevel) model with a random effect for each country, or a time-series model that uses a country’s own past Gini values, could handle this structure more directly and might predict changes in inequality rather than levels. Our flexible models (trees, forests, boosting, SVMs, a neural network, and k-NN) did at most marginally better than simple linear models. That suggests more data per country, rather than more complex methods, may be the more promising path to better predictions. A tuned classification threshold might also improve the flagging of highly unequal countries, and spatial models could use the fact that neighboring countries tend to have similar inequality. Finally, extending the data beyond 2016 and recovering real Gini estimates for the six countries we had to remove would make the results more complete. We hope this work encourages others to ask not just how much inequality a country has, but what its location and history may be hiding inside that number.
+
+
+# REFERENCES
+
+- psterk. *GapMinder - Income Inequality* [Data set]. Kaggle. https://www.kaggle.com/datasets/psterk/income-inequality
+- Gapminder Foundation. *Gapminder data*. https://www.gapminder.org/data/
+- Economist Intelligence Unit. *Democracy Index*. https://www.eiu.com/n/campaigns/democracy-index/
+- Our World in Data. *Democracy index (EIU)*. https://ourworldindata.org/grapher/democracy-index-eiu
+- World Bank. *Tax revenue (% of GDP)* (GC.TAX.TOTL.GD.ZS) and *Gross capital formation (% of GDP)* (NE.GDI.TOTL.ZS), World Development Indicators metadata.
+- World Bank. *World Development Indicators*. https://databank.worldbank.org/source/world-development-indicators
+- UN-Habitat (2008). *State of the World's Cities 2008/2009: Harmonious Cities*. United Nations Human Settlements Programme.
+- Kuhn, M., & Wickham, H. *Tidymodels: a collection of packages for modeling and machine learning using tidyverse principles*. https://www.tidymodels.org
