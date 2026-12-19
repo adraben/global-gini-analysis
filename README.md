@@ -161,3 +161,7 @@ The headline findings and visualizations in this README refer to the original su
 The underlying third-party dataset is not redistributed in this repository. See `data/README.md` for source attribution and dataset access information.
 
 Completed as part of STOR 320 at the University of North Carolina at Chapel Hill.
+
+## Authorship Note
+
+This GitHub repository was originally created by Aarush Kothapalli and has been recreated on this page with their permission.
